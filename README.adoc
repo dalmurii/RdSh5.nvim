@@ -11,9 +11,15 @@ R, d, % in newer neovim.
 
 == What it does
 
-`RdSh5.nvim` is a small set of Lua keymaps for `:Ex` (netrw) directory
-listings. It replaces netrw's built-in prompts with four predictable actions on
-the entry under the cursor:
+`RdSh5.nvim` is a small set of Lua keymaps for Neovim's directory listings.
+It works with both listing implementations:
+
+* **nvim.dir** — Neovim 0.13's builtin listing, opened by `nvim .` or
+  `:edit <dir>` (`ft=directory`).
+* **netrw** — the classic `:Ex` listing (`ft=netrw`).
+
+On either one, it replaces the builtin prompts with four predictable actions
+on the entry under the cursor:
 
 [cols="1,3"]
 |===
@@ -26,6 +32,10 @@ the entry under the cursor:
 
 Every action refreshes the listing afterwards and keeps the cursor on a valid
 entry.
+
+NOTE: `R` overrides `nvim.dir`'s builtin `R` (reload). Use `<Plug>(nvim-dir-reload)`
+or `:e` to reload a listing.
+
 
 == Install
 
@@ -72,6 +82,9 @@ require("rdsh5").setup({
   confirmation before deleting.
 - Names are validated: empty, `.`, `..`, and names containing `/` or `\` are
   rejected.
+- **nvim.dir**: `R` is taken over from the builtin reload mapping (see above).
+- **netrw**: the maps are re-asserted after netrw installs its own, so
+  `netrw_*` settings do not need changing.
 
 == License
 

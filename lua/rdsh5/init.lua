@@ -5,21 +5,27 @@
 --
 -- R, d, % in newer neovim.
 --
--- A small replacement for netrw's builtin R/d/%/D keymaps. It acts on the
--- entry under the cursor in a `:Ex` (netrw) directory listing:
+-- A small replacement for the builtin R/d/%/D keymaps of Neovim's directory
+-- listings. It works on both listing implementations:
+--
+--   * netrw    -- `:Ex` in a config that still ships netrw (`ft=netrw`)
+--   * nvim.dir -- Neovim 0.13's builtin listing, `nvim .` / `:edit <dir>`
+--                 (`ft=directory`, `b:nvim_dir`)
+--
+-- and acts on the entry under the cursor:
 --
 --   R  rename the entry under the cursor
 --   d  create a new directory in the listing's root
 --   %  create a new file in the listing's root
 --   D  recursively delete the entry under the cursor (with confirmation)
 --
--- Netrw is left in charge of the buffer; we only add keymaps and refresh the
--- listing after a mutation.
+-- The listing buffer stays owned by netrw / nvim.dir; we only add keymaps and
+-- ask it to redraw after a mutation.
 
 local M = {}
 
 local defaults = {
-  -- Keys installed on `ft=netrw` buffers. Set a mapping to `false` to disable it.
+  -- Keys installed on listing buffers. Set a mapping to `false` to disable it.
   mappings = {
     rename = 'R',
     mkdir = 'd',
@@ -35,65 +41,142 @@ local defaults = {
 
 local opts = vim.deepcopy(defaults)
 
---- Entry under the cursor, resolved against the listing root.
---- Returns nil when the cursor is not on a real entry (banner, `../`, `./`).
+----------------------------------------------------------------------------
+-- Listings
+----------------------------------------------------------------------------
+
+-- Which kind of listing a buffer is, if any.
+--- @param buf integer
+--- @return 'netrw'|'nvim-dir'|nil
+local function listing_kind(buf)
+  if not vim.api.nvim_buf_is_valid(buf) then
+    return nil
+  end
+  if vim.bo[buf].filetype == 'netrw' then
+    return 'netrw'
+  end
+  -- nvim.dir marks its buffers with `b:nvim_dir` (a state table).
+  if vim.b[buf].nvim_dir ~= nil then
+    return 'nvim-dir'
+  end
+  return nil
+end
+
+-- Root directory of a listing buffer.
+--- @param buf integer
+--- @return string|nil
+local function listing_root(buf)
+  if listing_kind(buf) == 'netrw' then
+    local root = vim.b[buf].netrw_curdir
+    if root and root ~= '' then
+      return root
+    end
+    return nil
+  end
+  if listing_kind(buf) == 'nvim-dir' then
+    local name = vim.api.nvim_buf_get_name(buf)
+    if name ~= '' then
+      return name
+    end
+  end
+  return nil
+end
+
+-- Entry name from a listing line. Returns nil for lines that are not entries
+-- (netrw's banner, `../`, `./`, nvim.dir's empty placeholder line).
+--- @param line string|nil
+--- @param kind 'netrw'|'nvim-dir'
+--- @return string|nil
+local function entry_name(line, kind)
+  if not line or line == '' then
+    return nil
+  end
+  if kind == 'nvim-dir' then
+    if line == '' then
+      return nil
+    end
+    -- nvim.dir renders `name/` for directories, `name` for files.
+    return (line:gsub('/$', ''))
+  end
+
+  -- netrw: strip mail-style annotations `*` executable, `@` symlink, `|` viminfo.
+  local name = line:gsub('[%*@|]$', '')
+  if name == '' or name == '../' or name == './' then
+    return nil
+  end
+  name = name:gsub('/$', '')
+  if name == '..' or name == '.' then
+    return nil
+  end
+  return name
+end
+
+-- Resolve the entry under the cursor. Returns nil for non-entry lines.
+--- @param buf integer
 --- @return string|nil full path
---- @return string|nil basename (with netrw's `@`/`*` suffixes stripped)
-local function entry_under_cursor()
-  local root = vim.b.netrw_curdir
-  if not root or root == '' then
+--- @return string|nil basename
+local function entry_under_cursor(buf)
+  local kind = listing_kind(buf)
+  local root = listing_root(buf)
+  if not kind or not root then
     return nil, nil
   end
 
   local lnum = vim.api.nvim_win_get_cursor(0)[1]
-  local bannercnt = tonumber(vim.b.netrw_bannercnt or vim.g.netrw_bannercnt) or 0
-  if lnum <= bannercnt then
-    return nil, nil
+
+  if kind == 'netrw' then
+    -- Skip netrw's header banner.
+    local bannercnt = tonumber(vim.b[buf].netrw_bannercnt or vim.g.netrw_bannercnt) or 0
+    if lnum <= bannercnt then
+      return nil, nil
+    end
   end
 
-  local line = vim.api.nvim_buf_get_lines(0, lnum - 1, lnum, false)[1]
-  if not line then
-    return nil, nil
-  end
-
-  -- Strip netrw's mail-style annotations: `*` executable, `@` symlink, `|` viminfo.
-  local name = line:gsub('[%*@|]$', '')
-  if name == '' or name == '../' or name == './' then
-    return nil, nil
-  end
-
-  -- Directory entries carry a trailing slash; the path itself is the same.
-  name = name:gsub('/$', '')
-  if name == '..' or name == '.' then
+  local line = vim.api.nvim_buf_get_lines(buf, lnum - 1, lnum, false)[1]
+  local name = entry_name(line, kind)
+  if not name then
     return nil, nil
   end
 
   return root .. '/' .. name, name
 end
 
---- Refresh the netrw listing in a window showing it (or the current one).
---- Returns the cursor line number to restore afterwards, or nil.
+-- Ask a listing buffer to redraw itself. Returns the cursor line to restore.
 --- @param buf integer
 --- @return integer|nil
-local function refresh(buf)
+local function refresh_listing(buf)
   local win = vim.fn.win_findbuf(buf)[1]
   if not win then
     return nil
   end
   local lnum = vim.fn.getcurpos(win)[2]
+  local kind = listing_kind(buf)
+
   vim.api.nvim_win_call(win, function()
-    local dir = vim.b[buf].netrw_curdir
-    if dir and dir ~= '' then
-      vim.cmd(('silent! Explore %s'):format(vim.fn.fnameescape(dir)))
+    if kind == 'netrw' then
+      local dir = vim.b[buf].netrw_curdir
+      if dir and dir ~= '' then
+        vim.cmd(('silent! Explore %s'):format(vim.fn.fnameescape(dir)))
+      end
+    elseif kind == 'nvim-dir' then
+      local dir = vim.api.nvim_buf_get_name(buf)
+      if dir ~= '' then
+        vim.cmd(('silent! edit %s'):format(vim.fn.fnameescape(dir)))
+      end
     end
   end)
+
   return lnum
 end
 
+----------------------------------------------------------------------------
+-- Helpers
+----------------------------------------------------------------------------
+
 --- Sibling-safe path check: reject anything escaping the listing root.
---- @param root string
 --- @param name string
-local function validate_name(root, name)
+--- @return boolean
+local function validate_name(name)
   if name == '' or name == '.' or name == '..' then
     return false
   end
@@ -104,6 +187,9 @@ local function validate_name(root, name)
 end
 
 --- Prompt for a single name; returns nil when cancelled/empty.
+--- @param label string
+--- @param default? string
+--- @return string|nil
 local function prompt(label, default)
   local v = vim.fn.input({
     prompt = label .. ': ',
@@ -115,33 +201,20 @@ local function prompt(label, default)
   return v
 end
 
+--- @param msg string
 local function notify(msg)
   vim.notify('rdsh5: ' .. msg, vim.log.levels.INFO)
 end
 
-local function post(action, path)
-  -- The buffer the key was pressed in is the one to refresh. When the actions
-  -- are invoked from Lua tests (or another window) the netrw buffer may not be
-  -- the current one, so search for it.
-  local buf = vim.api.nvim_get_current_buf()
-  if vim.bo[buf].filetype ~= 'netrw' then
-    local found = nil
-    for _, b in ipairs(vim.api.nvim_list_bufs()) do
-      if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].filetype == 'netrw' then
-        found = b
-        break
-      end
-    end
-    if found then
-      buf = found
-    end
-  end
-
-  local ok, lnum = pcall(refresh, buf)
+--- Refresh the listing that was mutated, then run the optional callback.
+--- @param action string
+--- @param path string
+--- @param buf integer
+local function post(action, path, buf)
+  local ok, lnum = pcall(refresh_listing, buf)
   if not ok then
     vim.notify('rdsh5: refresh failed: ' .. tostring(lnum), vim.log.levels.WARN)
   elseif lnum then
-    -- Keep the cursor on a valid entry after the listing changed.
     local total = vim.api.nvim_buf_line_count(buf)
     local target = math.min(lnum, total)
     local win = vim.fn.win_findbuf(buf)[1]
@@ -155,16 +228,51 @@ local function post(action, path)
   end
 end
 
+-- Buffer to operate on: the current one when it is a listing, otherwise a
+-- loaded listing buffer found among the buffers (covers actions invoked from
+-- another window or from Lua).
+--- @return integer|nil
+local function target_buf()
+  local buf = vim.api.nvim_get_current_buf()
+  if listing_kind(buf) then
+    return buf
+  end
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(b) and listing_kind(b) then
+      return b
+    end
+  end
+  return nil
+end
+
+local function require_entry(buf)
+  if not buf then
+    notify('not a directory listing')
+    return nil, nil, nil
+  end
+  local path, name = entry_under_cursor(buf)
+  if not path then
+    notify('no entry under the cursor')
+    return nil, nil, nil
+  end
+  return path, name, buf
+end
+
+----------------------------------------------------------------------------
+-- Actions
+----------------------------------------------------------------------------
+
 --- R -- rename the entry under the cursor.
 function M.rename()
-  local root = vim.b.netrw_curdir
-  local path, name = entry_under_cursor()
+  local buf = target_buf()
+  local root = buf and listing_root(buf)
+  local path, name, b = require_entry(buf)
   if not path then
-    return notify('no entry under the cursor')
+    return
   end
 
   local newname = prompt('Rename', name)
-  if not newname or not validate_name(root, newname) then
+  if not newname or not validate_name(newname) then
     return
   end
   if newname == name then
@@ -175,18 +283,19 @@ function M.rename()
   if not ok then
     return notify('rename failed: ' .. tostring(err))
   end
-  post('rename', root .. '/' .. newname)
+  post('rename', root .. '/' .. newname, b)
 end
 
 --- d -- create a new directory in the listing's root.
 function M.mkdir()
-  local root = vim.b.netrw_curdir
-  if not root or root == '' then
+  local buf = target_buf()
+  local root = buf and listing_root(buf)
+  if not root then
     return notify('not a directory listing')
   end
 
   local name = prompt('New directory')
-  if not name or not validate_name(root, name) then
+  if not name or not validate_name(name) then
     return
   end
 
@@ -195,18 +304,19 @@ function M.mkdir()
   if not ok then
     return notify('mkdir failed: ' .. tostring(err))
   end
-  post('mkdir', target)
+  post('mkdir', target, buf)
 end
 
 --- % -- create a new file in the listing's root.
 function M.newfile()
-  local root = vim.b.netrw_curdir
-  if not root or root == '' then
+  local buf = target_buf()
+  local root = buf and listing_root(buf)
+  if not root then
     return notify('not a directory listing')
   end
 
   local name = prompt('New file')
-  if not name or not validate_name(root, name) then
+  if not name or not validate_name(name) then
     return
   end
 
@@ -214,22 +324,23 @@ function M.newfile()
   local fd, err = vim.uv.fs_open(target, 'wx', 420) -- 0644; fail if it exists
   if not fd then
     -- wx fails on existing files; fall back to opening for append ("touch").
-    local fd2, err2 = vim.uv.fs_open(target, 'a', 420)
+    local fd2 = vim.uv.fs_open(target, 'a', 420)
     if not fd2 then
-      return notify('new file failed: ' .. tostring(err2 or err))
+      return notify('new file failed: ' .. tostring(err))
     end
     vim.uv.fs_close(fd2)
   else
     vim.uv.fs_close(fd)
   end
-  post('newfile', target)
+  post('newfile', target, buf)
 end
 
 --- D -- recursively delete the entry under the cursor.
 function M.delete()
-  local path, name = entry_under_cursor()
+  local buf = target_buf()
+  local path, name, b = require_entry(buf)
   if not path then
-    return notify('no entry under the cursor')
+    return
   end
 
   if opts.confirm_delete then
@@ -262,20 +373,25 @@ function M.delete()
       end
     end
   end
-  post('delete', path)
+  post('delete', path, b)
 end
 
---- Install the buffer-local keymaps for `ft=netrw`.
+----------------------------------------------------------------------------
+-- Attach / setup
+----------------------------------------------------------------------------
+
+--- Install the buffer-local keymaps on a listing buffer.
 ---
---- Netrw's `s:NetrwMaps()` runs *after* the `FileType netrw` event and does
---- `nnoremap <buffer> R`, `d`, `D`, `%` unconditionally (unlike `%`'s guarded
---- path, `R`/`d`/`D` are not wrapped in `hasmapto()`). So a single FileType
---- attach gets overwritten right away. We therefore re-assert the maps on
---- every listing completion, which is also when netrw restores its own.
---- @param buf integer
+--- For netrw: `s:NetrwMaps()` runs *after* the `FileType netrw` event and does
+--- `nnoremap <buffer> R`, `d`, `D` unconditionally (they are not wrapped in
+--- `hasmapto()`), so the maps have to be re-asserted once the listing is
+--- shown. nvim.dir installs its own maps during its render pass as well, and
+--- `R` there means "reload" -- our mapping takes that slot over.
+--- @param buf? integer
 function M.attach(buf)
   buf = buf or vim.api.nvim_get_current_buf()
-  if not vim.api.nvim_buf_is_valid(buf) or vim.bo[buf].filetype ~= 'netrw' then
+  local kind = listing_kind(buf)
+  if not kind then
     return
   end
 
@@ -299,40 +415,56 @@ function M.attach(buf)
   end
 end
 
---- Setup: install the autocmds that (re)attach the maps to netrw buffers.
+--- Setup: install the autocmds that (re)attach the maps to listing buffers.
 --- @param user? table
 function M.setup(user)
   opts = vim.tbl_deep_extend('force', vim.deepcopy(defaults), user or {})
 
   local group = vim.api.nvim_create_augroup('RdSh5', { clear = true })
 
-  -- FileType is the first chance; netrw usually overwrites the maps later.
+  local function maybe_attach(buf)
+    if listing_kind(buf) then
+      M.attach(buf)
+    end
+  end
+
+  -- FileType is the first chance; netrw/nvim.dir may overwrite the maps later.
   vim.api.nvim_create_autocmd('FileType', {
     group = group,
-    pattern = 'netrw',
+    pattern = { 'netrw', 'directory' },
     callback = function(ev)
-      M.attach(ev.buf)
+      maybe_attach(ev.buf)
     end,
   })
 
-  -- Every listing (re)build ends by running netrw's own map setup. Re-assert
-  -- ours after the buffer has settled: BufWinEnter fires when the listing is
-  -- shown, and the CursorHold fallback catches listings netrw redraws in
-  -- place without a BufWinEnter.
+  -- Re-assert after the listing has been rendered and shown.
   vim.api.nvim_create_autocmd({ 'BufWinEnter', 'BufEnter' }, {
     group = group,
     pattern = '*',
     callback = function(ev)
-      if vim.bo[ev.buf].filetype == 'netrw' then
-        M.attach(ev.buf)
-      end
+      maybe_attach(ev.buf)
     end,
   })
 
-  -- Also attach to netrw buffers that already exist (e.g. lazy `setup()`).
+  -- nvim.dir renders lazily (async list callback) and installs its own maps
+  -- *after* this event: `DirReadPost` fires inside the render, then `M._map`
+  -- sets `R -> <Plug>(nvim-dir-reload)` and friends. Defer to the next tick so
+  -- our attach wins.
+  vim.api.nvim_create_autocmd('User', {
+    group = group,
+    pattern = 'DirReadPost',
+    callback = function(ev)
+      local buf = ev.buf or vim.api.nvim_get_current_buf()
+      vim.schedule(function()
+        maybe_attach(buf)
+      end)
+    end,
+  })
+
+  -- Also attach to listing buffers that already exist (e.g. lazy `setup()`).
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].filetype == 'netrw' then
-      M.attach(buf)
+    if vim.api.nvim_buf_is_loaded(buf) then
+      maybe_attach(buf)
     end
   end
 end
