@@ -266,9 +266,16 @@ function M.delete()
 end
 
 --- Install the buffer-local keymaps for `ft=netrw`.
-function M.attach()
-  local buf = vim.api.nvim_get_current_buf()
-  if vim.bo[buf].filetype ~= 'netrw' then
+---
+--- Netrw's `s:NetrwMaps()` runs *after* the `FileType netrw` event and does
+--- `nnoremap <buffer> R`, `d`, `D`, `%` unconditionally (unlike `%`'s guarded
+--- path, `R`/`d`/`D` are not wrapped in `hasmapto()`). So a single FileType
+--- attach gets overwritten right away. We therefore re-assert the maps on
+--- every listing completion, which is also when netrw restores its own.
+--- @param buf integer
+function M.attach(buf)
+  buf = buf or vim.api.nvim_get_current_buf()
+  if not vim.api.nvim_buf_is_valid(buf) or vim.bo[buf].filetype ~= 'netrw' then
     return
   end
 
@@ -292,24 +299,40 @@ function M.attach()
   end
 end
 
---- Setup: install the autocmd that attaches the maps to netrw buffers.
+--- Setup: install the autocmds that (re)attach the maps to netrw buffers.
 --- @param user? table
 function M.setup(user)
   opts = vim.tbl_deep_extend('force', vim.deepcopy(defaults), user or {})
 
   local group = vim.api.nvim_create_augroup('RdSh5', { clear = true })
+
+  -- FileType is the first chance; netrw usually overwrites the maps later.
   vim.api.nvim_create_autocmd('FileType', {
     group = group,
     pattern = 'netrw',
-    callback = function()
-      M.attach()
+    callback = function(ev)
+      M.attach(ev.buf)
+    end,
+  })
+
+  -- Every listing (re)build ends by running netrw's own map setup. Re-assert
+  -- ours after the buffer has settled: BufWinEnter fires when the listing is
+  -- shown, and the CursorHold fallback catches listings netrw redraws in
+  -- place without a BufWinEnter.
+  vim.api.nvim_create_autocmd({ 'BufWinEnter', 'BufEnter' }, {
+    group = group,
+    pattern = '*',
+    callback = function(ev)
+      if vim.bo[ev.buf].filetype == 'netrw' then
+        M.attach(ev.buf)
+      end
     end,
   })
 
   -- Also attach to netrw buffers that already exist (e.g. lazy `setup()`).
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].filetype == 'netrw' then
-      vim.api.nvim_buf_call(buf, M.attach)
+      M.attach(buf)
     end
   end
 end
