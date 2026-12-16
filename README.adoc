@@ -1,0 +1,78 @@
+[subs="verbatim"]
+....
+  ____     _ ____  _     ____              _           
+ |  _ \ __| / ___|| |__ | ___|  _ ____   _(_)_ __ ___  
+ | |_) / _` \___ \| '_ \|___ \ | '_ \ \ / / | '_ ` _ \ 
+ |  _ < (_| |___) | | | |___) || | | \ V /| | | | | | |
+ |_| \_\__,_|____/|_| |_|____(_)_| |_|\_/ |_|_| |_| |_|
+....
+
+R, d, % in newer neovim.
+
+== What it does
+
+`RdSh5.nvim` is a small set of Lua keymaps for `:Ex` (netrw) directory
+listings. It replaces netrw's built-in prompts with four predictable actions on
+the entry under the cursor:
+
+[cols="1,3"]
+|===
+| Key | Action
+| `R` | Rename the entry under the cursor
+| `d` | Create a new directory in the listing's root
+| `%` | Create a new file in the listing's root
+| `D` | Recursively delete the entry under the cursor (asks first)
+|===
+
+Every action refreshes the listing afterwards and keeps the cursor on a valid
+entry.
+
+== Install
+
+lazy.nvim:
+
+[source,lua]
+----
+{
+  "dalmurii/RdSh5.nvim",
+  opts = {},
+}
+----
+
+Or manually, then call `require("rdsh5").setup()` from your config. The plugin
+does nothing until `setup()` is called, so it never clobbers your own keymaps
+by accident.
+
+== Setup
+
+[source,lua]
+----
+require("rdsh5").setup({
+  -- Keys installed on `ft=netrw` buffers. Set a mapping to false to disable it.
+  mappings = {
+    rename = "R",
+    mkdir = "d",
+    newfile = "%",
+    delete = "D",
+  },
+  -- Ask before a recursive delete.
+  confirm_delete = true,
+  -- Called after a successful mutation: function(action, path)
+  -- where action is "rename" | "mkdir" | "newfile" | "delete".
+  on_change = nil,
+})
+----
+
+`:RdSh5` is also available as a command that runs `setup()` with defaults.
+
+== Notes
+
+- `R` and `D` act on the entry under the cursor; `d` and `%` create in the
+  listing's root. `D` refuses to act on `../` and `./`, and asks for
+  confirmation before deleting.
+- Names are validated: empty, `.`, `..`, and names containing `/` or `\` are
+  rejected.
+
+== License
+
+GPL-3.0-or-later. See `LICENSE`.
